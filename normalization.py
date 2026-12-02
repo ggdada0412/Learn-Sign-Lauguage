@@ -22,7 +22,7 @@ def normalize_keypoints(keypoints):
     return (keypoints - center) / shoulder_dist
 
 
-def normalize_sequence(frames, left_valid, right_valid):
+def normalize_sequence(frames, left_valid, right_valid, return_kept=False):
     """
     frames: (T, 67, 2) 原始座標 (缺失的手部內容會被忽略)
     left_valid / right_valid: (T,) bool，該幀手部是否偵測到
@@ -31,12 +31,14 @@ def normalize_sequence(frames, left_valid, right_valid):
     肩膀無效的幀會被丟棄。
     回傳 (seq, left_valid, right_valid)，遮罩與 seq 逐幀對齊，
     供評分時區分「真的偵測到」與「補出來的」手部。
+    return_kept=True 時多回傳第 4 個值：每個輸入幀是否被保留 (bool 陣列)。
     """
-    out, out_lv, out_rv = [], [], []
+    out, out_lv, out_rv, kept = [], [], [], []
     prev_left = np.zeros((HAND_N, 2), dtype=np.float32)
     prev_right = np.zeros((HAND_N, 2), dtype=np.float32)
     for kp, lv, rv in zip(frames, left_valid, right_valid):
         norm = normalize_keypoints(kp)
+        kept.append(norm is not None)
         if norm is None:
             continue
         if lv:
@@ -50,6 +52,7 @@ def normalize_sequence(frames, left_valid, right_valid):
         out.append(norm)
         out_lv.append(bool(lv))
         out_rv.append(bool(rv))
-    return (np.array(out, dtype=np.float32),
-            np.array(out_lv, dtype=bool),
-            np.array(out_rv, dtype=bool))
+    result = (np.array(out, dtype=np.float32),
+              np.array(out_lv, dtype=bool),
+              np.array(out_rv, dtype=bool))
+    return result + (np.array(kept, dtype=bool),) if return_kept else result

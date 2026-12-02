@@ -20,7 +20,8 @@ from load_how2sign_skeleton import (
 )
 from normalization import normalize_sequence
 from test_pipeline import evaluate
-from course import load_translations, build_units, ProgressStore, PASS_SCORE
+from course import load_translations, build_units, PASS_SCORE
+import supabase_service as svc
 
 VIDEO_DIR = "val_rgb_front"
 MODEL_PATH = os.path.join("models", "holistic_landmarker.task")
@@ -142,11 +143,29 @@ def list_available_clips():
             if os.path.exists(os.path.join(VIDEO_DIR, c + ".mp4"))]
 
 
-def video_frame_count(path):
-    cap = cv2.VideoCapture(path)
-    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    cap.release()
-    return max(n, 0)
+def list_all_clips():
+    """CSV 中本機有骨架資料的全部 (句子, clip_id)，維持資料集原本順序。"""
+    return load_sentence_clips(DEFAULT_CSV, DEFAULT_BASE_DIR)
+
+
+def render_skeleton_frame(pts, left_valid, right_valid):
+    """把一幀「肩寬正規化」座標畫成骨架圖 (RGB)，用於本機沒有老師影片時的示範。"""
+    img = np.full((VIDEO_H, VIDEO_W, 3), (28, 28, 34), dtype=np.uint8)
+    origin = np.array([VIDEO_W / 2, 95.0])
+    scale = 80.0
+    xy = pts * scale + origin
+
+    def pt(i):
+        return int(xy[i][0]), int(xy[i][1])
+
+    for a, b in EDGES:
+        if (25 <= a < 46 and not left_valid) or (46 <= a < 67 and not right_valid):
+            continue
+        color = (90, 220, 120) if a < 25 else ((255, 165, 60) if a < 46 else (70, 160, 255))
+        cv2.line(img, pt(a), pt(b), color, 2, cv2.LINE_AA)
+    cv2.circle(img, pt(0), 14, (90, 220, 120), 2, cv2.LINE_AA)
+    cv2.putText(img, "SKELETON", (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (140, 140, 150), 1)
+    return img
 
 
 def fit_to_panel(frame):
@@ -222,6 +241,17 @@ class TeacherPlayer:
         self.total = len(frames)
         self.reset()
 
+    def load_skeleton(self, seq, lv, rv, indices, fps=24.0):
+        """沒有老師影片時，用 OpenPose 骨架資料繪製示範動畫 (依原始幀編號補齊成完整幀數)。"""
+        self.fps = fps
+        rendered = [render_skeleton_frame(seq[k], lv[k], rv[k]) for k in range(len(seq))]
+        total = int(indices.max()) + 1
+        src = np.clip(np.searchsorted(indices, np.arange(total), side="right") - 1,
+                      0, len(seq) - 1)
+        self.frames = [rendered[k] for k in src]
+        self.total = total
+        self.reset()
+
     def reset(self):
         self.lo, self.hi = 0, max(0, self.total - 1)
         self.pos = 0.0
@@ -278,6 +308,128 @@ class TeacherPlayer:
 # --------------------------------------------------
 # 主視窗
 # --------------------------------------------------
+class ProgressView:
+    """目前登入使用者的進度快取 ({clip_id: 紀錄})，實際儲存由 supabase_service 負責。"""
+
+    def __init__(self, data=None):
+        self.data = dict(data or {})
+
+    def best(self, clip_id):
+        return float(self.data.get(clip_id, {}).get("best_score", 0.0))
+
+    def attempts(self, clip_id):
+        return int(self.data.get(clip_id, {}).get("attempts", 0))
+
+    def passed(self, clip_id):
+        return self.best(clip_id) >= PASS_SCORE
+
+    def update(self, clip_id, entry):
+        self.data[clip_id] = entry
+
+    def record_local(self, clip_id, unit_name, score):
+        """雲端儲存失敗時，至少讓本次畫面上的進度保持一致。"""
+        old = self.data.get(clip_id, {})
+        self.data[clip_id] = {"unit_name": unit_name,
+                              "best_score": max(self.best(clip_id), float(score)),
+                              "attempts": int(old.get("attempts", 0)) + 1}
+
+
+# --------------------------------------------------
+# 登入 / 註冊畫面
+# --------------------------------------------------
+class LoginView(ctk.CTkFrame):
+    def __init__(self, master, on_success):
+        super().__init__(master, corner_radius=0, fg_color=("gray90", "gray12"))
+        self.on_success = on_success
+        self.mode = "login"
+
+        self.badge = ctk.CTkLabel(self, text="", corner_radius=12, height=28, padx=12,
+                                  font=ctk.CTkFont(FONT, 12, "bold"), text_color="white")
+        self.badge.place(relx=1.0, x=-16, y=16, anchor="ne")
+
+        card = ctk.CTkFrame(self, width=420, height=500, corner_radius=18)
+        card.place(relx=0.5, rely=0.5, anchor="center")
+        card.grid_propagate(False)
+        card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(card, text="手語學習系統", font=ctk.CTkFont(FONT, 28, "bold")).grid(
+            row=0, column=0, pady=(30, 2))
+        ctk.CTkLabel(card, text="登入後開始練習，進度會綁定你的帳號",
+                     text_color=("gray30", "gray70"), font=ctk.CTkFont(FONT, 13)).grid(
+            row=1, column=0, pady=(0, 16))
+        self.seg = ctk.CTkSegmentedButton(card, values=["登入", "註冊新帳號"], command=self._switch,
+                                          font=ctk.CTkFont(FONT, 14))
+        self.seg.set("登入")
+        self.seg.grid(row=2, column=0, padx=36, pady=(0, 16), sticky="ew")
+
+        self.email = ctk.CTkEntry(card, placeholder_text="Email", height=40)
+        self.email.grid(row=3, column=0, padx=36, pady=6, sticky="ew")
+        self.name = ctk.CTkEntry(card, placeholder_text="顯示暱稱（註冊時使用）", height=40)
+        self.name.grid(row=4, column=0, padx=36, pady=6, sticky="ew")
+        self.password = ctk.CTkEntry(card, placeholder_text="密碼（至少 6 個字元）", show="●", height=40)
+        self.password.grid(row=5, column=0, padx=36, pady=6, sticky="ew")
+        self.message = ctk.CTkLabel(card, text="", wraplength=340, text_color="#d9534f",
+                                    font=ctk.CTkFont(FONT, 13))
+        self.message.grid(row=6, column=0, padx=36, pady=(8, 0))
+        self.submit_btn = ctk.CTkButton(card, text="登入", height=42,
+                                        font=ctk.CTkFont(FONT, 15, "bold"), command=self.submit)
+        self.submit_btn.grid(row=7, column=0, padx=36, pady=(12, 8), sticky="ew")
+        self.hint = ctk.CTkLabel(card, text="", wraplength=340, justify="center",
+                                 text_color=("gray40", "gray60"), font=ctk.CTkFont(FONT, 11))
+        self.hint.grid(row=8, column=0, padx=36, pady=(4, 0))
+        for e in (self.email, self.name, self.password):
+            e.bind("<Return>", lambda _e: self.submit())
+        self.name.grid_remove()
+        self.refresh_status()
+
+    def refresh_status(self):
+        cloud = svc.get_mode() == svc.MODE_SUPABASE
+        self.badge.configure(text=("● " + svc.status_text()),
+                             fg_color="#2fa84f" if cloud else "#c77d1a")
+        self.hint.configure(text="" if cloud else
+                            "目前為本機測試模式：帳號與進度只儲存在這台電腦。\n"
+                            "在 .env 填入 Supabase 金鑰後會自動切換為雲端。")
+
+    def _switch(self, value):
+        self.mode = "login" if value == "登入" else "register"
+        self.seg.set(value)
+        self.submit_btn.configure(text="登入" if self.mode == "login" else "建立帳號")
+        if self.mode == "register":
+            self.name.grid()
+        else:
+            self.name.grid_remove()
+        self.message.configure(text="")
+
+    def _show(self, text, ok=False):
+        self.message.configure(text=text, text_color="#2fa84f" if ok else "#d9534f")
+
+    def submit(self):
+        email, pw, name = self.email.get(), self.password.get(), self.name.get()
+        try:
+            if self.mode == "login":
+                session = svc.login_user(email, pw)
+            else:
+                session = svc.register_user(email, pw, name)
+        except svc.NeedsConfirmation as exc:
+            self._switch("登入")
+            self._show(str(exc), ok=True)
+            return
+        except svc.AuthError as exc:
+            self._show(str(exc))
+            return
+        self.password.delete(0, "end")
+        self._show("")
+        self.on_success(session)
+
+    def reset(self):
+        for e in (self.email, self.name, self.password):
+            e.delete(0, "end")
+        self._switch("登入")
+        self.refresh_status()
+
+
+# --------------------------------------------------
+# 主視窗
+# --------------------------------------------------
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -287,19 +439,21 @@ class App(ctk.CTk):
         self.geometry("1320x900")
         self.minsize(1180, 760)
 
-        clips = list_available_clips()
+        clips = list_all_clips()
         if not clips:
-            messagebox.showerror("錯誤", "找不到同時存在於 CSV、骨架與影片資料夾的句子。")
+            messagebox.showerror("錯誤", "找不到可用的句子資料 (CSV 與 val_2D_keypoints)。")
             self.after(10, self.destroy)
             return
 
         self.sentences = {c: s for s, c in clips}
         self.translations = load_translations()
-        self.progress = ProgressStore()
-        items = [(c, s, video_frame_count(os.path.join(VIDEO_DIR, c + ".mp4"))) for s, c in clips]
-        self.units = build_units(items)
+        self.units = build_units([(c, s) for s, c in clips])
         self.order = [c[0] for u in self.units for c in u["clips"]]
         self.unit_of = {c[0]: u["name"] for u in self.units for c in u["clips"]}
+        self.unit_index_of = {c[0]: i for i, u in enumerate(self.units) for c in u["clips"]}
+        self.current_unit = 0
+        self.user = None
+        self.progress = ProgressView()
 
         self.landmarker = create_landmarker()
         self.last_ts = 0
@@ -324,63 +478,116 @@ class App(ctk.CTk):
         self.record_start = 0.0
         self.rec = []
 
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self.app_frame = ctk.CTkFrame(self, corner_radius=0, fg_color="transparent")
         self._build_ui()
-        self.select_clip(self.order[0])
+        self.login_view = LoginView(self, self._on_login)
+        self.login_view.grid(row=0, column=0, sticky="nsew")
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self._tick_teacher()
         self._tick_student()
 
+    # ---------- 登入 / 登出 ----------
+    def _on_login(self, session):
+        self.user = session
+        try:
+            data = svc.get_user_progress(session.user_id)
+        except svc.AuthError as exc:
+            data = {}
+            messagebox.showwarning("讀取進度失敗", str(exc))
+        self.progress = ProgressView(data)
+        self.hi_label.configure(text=f"Hi, {session.display_name}")
+        self.mode_label.configure(text=svc.status_text())
+        self.login_view.grid_remove()
+        self.app_frame.grid(row=0, column=0, sticky="nsew")
+        self.show_unit(0)
+
+    def logout(self):
+        if self.phase != "idle":
+            self.status_label.configure(text="錄製中無法登出")
+            return
+        svc.logout_user()
+        self.user = None
+        self.progress = ProgressView()
+        self.player.playing = False
+        self.last_result = None
+        self.app_frame.grid_remove()
+        self.login_view.reset()
+        self.login_view.grid(row=0, column=0, sticky="nsew")
+
+    def _save_progress(self, score):
+        unit = self.unit_of[self.clip_id]
+        try:
+            entry = svc.save_user_progress(self.user.user_id, self.clip_id, unit, score)
+            self.progress.update(self.clip_id, entry)
+        except svc.AuthError as exc:
+            self.progress.record_local(self.clip_id, unit, score)
+            self.status_label.configure(text=f"進度未能同步：{exc}")
+
     # ---------- UI ----------
     def _build_ui(self):
-        self.grid_columnconfigure(1, weight=1)
-        self.grid_rowconfigure(0, weight=1)
-        self._build_sidebar()
-        self.main = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        f = self.app_frame
+        f.grid_columnconfigure(1, weight=1)
+        f.grid_rowconfigure(0, weight=1)
+        self._build_sidebar(f)
+        self.main = ctk.CTkScrollableFrame(f, fg_color="transparent")
         self.main.grid(row=0, column=1, sticky="nsew", padx=(0, 8), pady=8)
         self.main.grid_columnconfigure(0, weight=1)
+        self._build_topbar(self.main)
         self._build_steps(self.main)
         self._build_info(self.main)
         self._build_media(self.main)
         self._build_diag(self.main)
 
-    def _build_sidebar(self):
-        side = ctk.CTkFrame(self, width=330, corner_radius=0)
+    def _build_topbar(self, parent):
+        bar = ctk.CTkFrame(parent, corner_radius=12)
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        bar.grid_columnconfigure(1, weight=1)
+        self.hi_label = ctk.CTkLabel(bar, text="Hi,", font=ctk.CTkFont(FONT, 17, "bold"))
+        self.hi_label.grid(row=0, column=0, padx=16, pady=10, sticky="w")
+        self.mode_label = ctk.CTkLabel(bar, text="", font=ctk.CTkFont(FONT, 12),
+                                       text_color=("gray30", "gray70"))
+        self.mode_label.grid(row=0, column=1, padx=8, sticky="e")
+        ctk.CTkButton(bar, text="登出", width=70, fg_color="gray40", command=self.logout).grid(
+            row=0, column=2, padx=(4, 12), pady=8)
+
+    def _build_sidebar(self, parent):
+        side = ctk.CTkFrame(parent, width=330, corner_radius=0)
         side.grid(row=0, column=0, sticky="nsew")
         side.grid_propagate(False)
-        side.grid_rowconfigure(3, weight=1)
-        ctk.CTkLabel(side, text="手語學習系統", font=ctk.CTkFont(FONT, 22, "bold")).grid(
-            row=0, column=0, padx=16, pady=(16, 4), sticky="w")
+        side.grid_rowconfigure(2, weight=1)
         side.grid_columnconfigure(0, weight=1)
-        self.overall_label = ctk.CTkLabel(side, text="", font=ctk.CTkFont(FONT, 13))
-        self.overall_label.grid(row=1, column=0, padx=16, sticky="w")
-        self.overall_bar = ctk.CTkProgressBar(side)
-        self.overall_bar.grid(row=2, column=0, padx=16, pady=(4, 8), sticky="ew")
+        ctk.CTkLabel(side, text="手語學習系統", font=ctk.CTkFont(FONT, 22, "bold")).grid(
+            row=0, column=0, padx=16, pady=(16, 8), sticky="w")
+
+        # 單元切換器：每個單元一張卡片，顯示完成進度
+        cards = ctk.CTkFrame(side, fg_color="transparent")
+        cards.grid(row=1, column=0, sticky="ew", padx=10)
+        cards.grid_columnconfigure(0, weight=1)
+        self.unit_cards = []
+        for i, u in enumerate(self.units):
+            btn = ctk.CTkButton(cards, text="", height=56, anchor="w", corner_radius=10,
+                                font=ctk.CTkFont(FONT, 14, "bold"),
+                                command=lambda k=i: self.show_unit(k))
+            btn.grid(row=2 * i, column=0, sticky="ew", pady=(6, 0))
+            bar = ctk.CTkProgressBar(cards, height=8)
+            bar.grid(row=2 * i + 1, column=0, sticky="ew", padx=10, pady=(2, 0))
+            self.unit_cards.append((btn, bar))
+
         self.course_list = ctk.CTkScrollableFrame(side, fg_color="transparent")
-        self.course_list.grid(row=3, column=0, sticky="nsew", padx=4)
-        self.unit_labels, self.clip_buttons = {}, {}
-        for u in self.units:
-            lab = ctk.CTkLabel(self.course_list, text="", anchor="w",
-                               font=ctk.CTkFont(FONT, 14, "bold"))
-            lab.pack(fill="x", padx=8, pady=(10, 2))
-            self.unit_labels[u["name"]] = lab
-            for clip_id, _s, _n in u["clips"]:
-                b = ctk.CTkButton(self.course_list, text="", anchor="w", height=32,
-                                  fg_color="transparent", border_width=1,
-                                  text_color=("gray10", "gray90"),
-                                  font=ctk.CTkFont(FONT, 12),
-                                  command=lambda c=clip_id: self.select_clip(c))
-                b.pack(fill="x", padx=6, pady=2)
-                self.clip_buttons[clip_id] = b
+        self.course_list.grid(row=2, column=0, sticky="nsew", padx=4, pady=(10, 0))
+        self.clip_buttons = {}
         self.theme_switch = ctk.CTkSwitch(side, text="深色模式", command=self._toggle_theme)
         self.theme_switch.select()
-        self.theme_switch.grid(row=4, column=0, padx=16, pady=12, sticky="w")
+        self.theme_switch.grid(row=3, column=0, padx=16, pady=12, sticky="w")
 
     def _toggle_theme(self):
         ctk.set_appearance_mode("dark" if self.theme_switch.get() else "light")
 
     def _build_steps(self, parent):
         bar = ctk.CTkFrame(parent, corner_radius=12)
-        bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        bar.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         for i in range(3):
             bar.grid_columnconfigure(i, weight=1)
         titles = ["① 觀察與拆解", "② 實戰比劃錄製", "③ AI 診斷與複習"]
@@ -400,7 +607,7 @@ class App(ctk.CTk):
 
     def _build_info(self, parent):
         card = ctk.CTkFrame(parent, corner_radius=12)
-        card.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        card.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         card.grid_columnconfigure(0, weight=1)
         self.unit_var = ctk.CTkLabel(card, text="", anchor="w", text_color="#4fa3e0",
                                      font=ctk.CTkFont(FONT, 12, "bold"))
@@ -417,14 +624,14 @@ class App(ctk.CTk):
 
     def _build_media(self, parent):
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        row.grid(row=3, column=0, sticky="ew", pady=(0, 8))
         row.grid_columnconfigure((0, 1), weight=1, uniform="media")
 
         # --- 老師卡片 ---
         t = ctk.CTkFrame(row, corner_radius=12)
         t.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-        ctk.CTkLabel(t, text="老師示範", font=ctk.CTkFont(FONT, 15, "bold")).pack(
-            anchor="w", padx=12, pady=(8, 4))
+        self.teacher_title = ctk.CTkLabel(t, text="老師示範", font=ctk.CTkFont(FONT, 15, "bold"))
+        self.teacher_title.pack(anchor="w", padx=12, pady=(8, 4))
         self.teacher_label = ctk.CTkLabel(t, text="載入中…", width=VIDEO_W, height=VIDEO_H,
                                           fg_color="black", text_color="white", corner_radius=8)
         self.teacher_label.pack(padx=12)
@@ -496,7 +703,7 @@ class App(ctk.CTk):
 
     def _build_diag(self, parent):
         card = ctk.CTkFrame(parent, corner_radius=12)
-        card.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        card.grid(row=4, column=0, sticky="ew", pady=(0, 8))
         card.grid_columnconfigure(1, weight=1)
         card.grid_columnconfigure(2, weight=1)
         ctk.CTkLabel(card, text="AI 診斷", font=ctk.CTkFont(FONT, 15, "bold")).grid(
@@ -546,31 +753,60 @@ class App(ctk.CTk):
         self.next_lesson_btn.pack(side="left", padx=6)
 
     # ---------- 課程 / 側邊欄 ----------
+    def show_unit(self, index, select_first=True):
+        """切換到指定單元：重建該單元的句子清單，並(預設)選取第一個尚未通關的句子。"""
+        if self.phase != "idle" or not (0 <= index < len(self.units)):
+            return
+        self.current_unit = index
+        for w in self.course_list.winfo_children():
+            w.destroy()
+        try:
+            self.course_list._parent_canvas.yview_moveto(0.0)
+        except Exception:
+            pass
+        self.clip_buttons = {}
+        for n, (clip_id, _sentence) in enumerate(self.units[index]["clips"], 1):
+            b = ctk.CTkButton(self.course_list, text="", anchor="w", height=32,
+                              fg_color="transparent", border_width=1,
+                              text_color=("gray10", "gray90"), font=ctk.CTkFont(FONT, 12),
+                              command=lambda c=clip_id: self.select_clip(c))
+            b.pack(fill="x", padx=6, pady=2)
+            self.clip_buttons[clip_id] = b
+        if select_first:
+            ids = [c[0] for c in self.units[index]["clips"]]
+            target = next((c for c in ids if not self.progress.passed(c)), ids[0])
+            self.select_clip(target)
+        else:
+            self.refresh_sidebar()
+
     def refresh_sidebar(self):
-        passed_total = sum(1 for c in self.order if self.progress.passed(c))
-        self.overall_label.configure(
-            text=f"已通關 {passed_total} / {len(self.order)}（≥{PASS_SCORE:.0f} 分）　[ ] 內為歷史最高分")
-        self.overall_bar.set(passed_total / len(self.order))
-        for u in self.units:
+        for i, u in enumerate(self.units):
             ids = [c[0] for c in u["clips"]]
             done = sum(1 for c in ids if self.progress.passed(c))
-            self.unit_labels[u["name"]].configure(text=f"{u['name']}  （{done}/{len(ids)}）")
+            btn, bar = self.unit_cards[i]
+            btn.configure(text=f"{u['name']}\n已完成 {done} / {len(ids)} 句（≥{PASS_SCORE:.0f} 分）",
+                          fg_color=("#1f6aa5" if i == self.current_unit else ("gray70", "gray30")))
+            bar.set(done / len(ids))
         for clip_id, btn in self.clip_buttons.items():
             best = self.progress.best(clip_id)
             mark = "✅" if self.progress.passed(clip_id) else "⬜"
             tr = self.translations.get(clip_id, {}).get("zh_tw") or self.sentences[clip_id]
             short = tr if len(tr) <= 10 else tr[:10] + "…"
             score = f"{best:.0f}" if self.progress.attempts(clip_id) else "—"
-            btn.configure(text=f"{mark} {short}  [{score}]",
+            no = self.order.index(clip_id) + 1
+            btn.configure(text=f"{no:>2}. {mark} {short}  [{score}]",
                           fg_color=("#cfe3f5", "#1f4e79") if clip_id == self.clip_id else "transparent")
 
     def select_clip(self, clip_id):
         if self.phase != "idle":
             return
+        if self.unit_index_of[clip_id] != self.current_unit or not self.clip_buttons:
+            self.show_unit(self.unit_index_of[clip_id], select_first=False)
         self.clip_id = clip_id
         sentence = self.sentences[clip_id]
         tr = self.translations.get(clip_id, {})
-        self.unit_var.configure(text=self.unit_of[clip_id])
+        self.unit_var.configure(
+            text=f"{self.unit_of[clip_id]}　第 {self.order.index(clip_id) + 1} / {len(self.order)} 句")
         self.zh_label.configure(text=tr.get("zh_tw", "（尚無翻譯）"))
         self.en_label.configure(text=sentence)
         note = tr.get("note", "")
@@ -578,11 +814,18 @@ class App(ctk.CTk):
 
         self.teacher_label.configure(text="載入中…")
         self.update_idletasks()
-        self.player.load(os.path.join(VIDEO_DIR, clip_id + ".mp4"))
+        self.teacher_seq, self.teacher_left, self.teacher_right, indices = load_clip_keypoints(
+            os.path.join(DEFAULT_BASE_DIR, clip_id), return_indices=True)
+        video = os.path.join(VIDEO_DIR, clip_id + ".mp4")
+        if os.path.exists(video):
+            self.player.load(video)
+            self.teacher_title.configure(text="老師示範")
+        else:
+            self.player.load_skeleton(self.teacher_seq, self.teacher_left, self.teacher_right,
+                                      indices)
+            self.teacher_title.configure(text="老師示範（骨架動畫：本機沒有這句的影片）")
         self.frame_slider.configure(from_=1, to=max(2, self.player.total),
                                     number_of_steps=max(1, self.player.total - 1))
-        self.teacher_seq, self.teacher_left, self.teacher_right = load_clip_keypoints(
-            os.path.join(DEFAULT_BASE_DIR, clip_id))
         self.speed_btn.set("1.0x")
         self.player.speed = 1.0
         self.slice_menu.set(SLICE_MODES[0])
@@ -885,7 +1128,7 @@ class App(ctk.CTk):
         result = evaluate(self.teacher_seq, student_seq, self.teacher_left, self.teacher_right,
                           s_left, s_right, teacher_frames=self.player.total)
         self.last_result = result
-        self.progress.record(self.clip_id, result["score"])
+        self._save_progress(result["score"])
         self.show_diagnostics(result)
         self.refresh_sidebar()
         self.set_step(3)

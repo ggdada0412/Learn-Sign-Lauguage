@@ -6,5 +6,7 @@ models/
 scenario_cache/
 val_rgb_front/
 *.db
+.env
+local_users.json
 learning_progress.json
-learning_progress.json.tmp
+*.tmp

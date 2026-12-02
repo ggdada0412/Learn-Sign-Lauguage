@@ -1,4 +1,5 @@
 import os
+import re
 import glob
 import json
 import numpy as np
@@ -39,18 +40,25 @@ def _read_hand(person, key):
     return arr, True
 
 
-def load_clip_keypoints(clip_folder_path):
+def _frame_number(path, fallback):
+    """從檔名 (..._000000000187_keypoints.json) 取出原始影片的幀編號。"""
+    m = re.search(r"_(\d+)_keypoints\.json$", os.path.basename(path))
+    return int(m.group(1)) if m else fallback
+
+
+def load_clip_keypoints(clip_folder_path, return_indices=False):
     """
     讀取一個 clip 資料夾內所有 OpenPose JSON，回傳已正規化的
     (seq, left_valid, right_valid)。seq 為 (Frames, 67, 2)
     (身體 25 + 左手 21 + 右手 21)，遮罩為 (Frames,) bool。
+    return_indices=True 時多回傳第 4 個值：每幀對應的原始影片幀編號 (OpenPose 每隔一幀輸出一次)。
     """
     json_files = sorted(glob.glob(os.path.join(clip_folder_path, "*.json")))
     if not json_files:
         raise FileNotFoundError(f"在 {clip_folder_path} 找不到 JSON 檔")
 
-    frames, left_valid, right_valid = [], [], []
-    for file_path in json_files:
+    frames, left_valid, right_valid, numbers = [], [], [], []
+    for n, file_path in enumerate(json_files):
         with open(file_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if not data.get("people"):
@@ -61,10 +69,15 @@ def load_clip_keypoints(clip_folder_path):
         lh, lv = _read_hand(person, "hand_left_keypoints_2d")
         rh, rv = _read_hand(person, "hand_right_keypoints_2d")
 
+        numbers.append(_frame_number(file_path, n * 2))
         frames.append(np.vstack([pose, lh, rh]))
         left_valid.append(lv)
         right_valid.append(rv)
 
     if not frames:
         raise ValueError(f"{clip_folder_path} 中沒有偵測到人物")
-    return normalize_sequence(np.array(frames), left_valid, right_valid)
+    seq, lv, rv, kept = normalize_sequence(np.array(frames), left_valid, right_valid,
+                                           return_kept=True)
+    if return_indices:
+        return seq, lv, rv, np.array(numbers)[kept]
+    return seq, lv, rv
