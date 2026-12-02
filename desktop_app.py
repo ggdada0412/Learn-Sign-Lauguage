@@ -1,14 +1,16 @@
 import os
+import math
 import time
 import urllib.request
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import filedialog, messagebox
 
 import cv2
 import numpy as np
+import customtkinter as ctk
 import mediapipe as mp
 from mediapipe.tasks.python import BaseOptions, vision
-from PIL import Image, ImageTk
+from PIL import Image
 
 from load_how2sign_skeleton import (
     load_sentence_clips,
@@ -18,14 +20,18 @@ from load_how2sign_skeleton import (
 )
 from normalization import normalize_sequence
 from test_pipeline import evaluate
+from course import load_translations, build_units, ProgressStore, PASS_SCORE
 
 VIDEO_DIR = "val_rgb_front"
 MODEL_PATH = os.path.join("models", "holistic_landmarker.task")
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/holistic_landmarker/"
              "holistic_landmarker/float16/latest/holistic_landmarker.task")
 
-PANEL_W, PANEL_H = 480, 360
+VIDEO_W, VIDEO_H = 400, 300
 COUNTDOWN_SECONDS = 3
+SPEEDS = ["0.25x", "0.5x", "0.75x", "1.0x", "1.25x"]
+SLICE_MODES = ["完整播放", "切 2 段", "切 3 段", "切 4 段", "自訂每 N 幀"]
+FONT = "Microsoft JhengHei UI"
 
 # --------------------------------------------------
 # MediaPipe -> OpenPose 67 點 (BODY_25 + 左手 21 + 右手 21)
@@ -136,23 +142,22 @@ def list_available_clips():
             if os.path.exists(os.path.join(VIDEO_DIR, c + ".mp4"))]
 
 
-def video_duration(path):
+def video_frame_count(path):
     cap = cv2.VideoCapture(path)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.release()
-    return frames / fps if frames > 0 else 0.0
+    return max(n, 0)
 
 
 def fit_to_panel(frame):
     h, w = frame.shape[:2]
-    s = min(PANEL_W / w, PANEL_H / h)
+    s = min(VIDEO_W / w, VIDEO_H / h)
     return cv2.resize(frame, (int(w * s), int(h * s)))
 
 
-def to_photo(frame_bgr):
-    rgb = cv2.cvtColor(fit_to_panel(frame_bgr), cv2.COLOR_BGR2RGB)
-    return ImageTk.PhotoImage(Image.fromarray(rgb))
+def to_ctk_image(rgb):
+    pil = Image.fromarray(rgb)
+    return ctk.CTkImage(light_image=pil, dark_image=pil, size=(pil.width, pil.height))
 
 
 def grade(score):
@@ -165,111 +170,551 @@ def grade(score):
     return "多練習幾次"
 
 
+def score_color(score):
+    if score >= PASS_SCORE:
+        return "#2fa84f"
+    if score >= 50:
+        return "#e0912f"
+    return "#d9534f"
+
+
+def slice_ranges(total, mode, custom_n=50):
+    """回傳 [(起, 迄), ...]，幀編號從 1 起算，含頭尾。"""
+    if total <= 0:
+        return []
+    if mode.startswith("完整"):
+        return [(1, total)]
+    if mode.startswith("切"):
+        n = int(mode.split()[1])
+        size = math.ceil(total / n)
+    else:
+        size = max(5, int(custom_n))
+    return [(s, min(total, s + size - 1)) for s in range(1, total + 1, size)]
+
+
+# --------------------------------------------------
+# 老師影片播放器 (全部幀載入記憶體，以時間推進幀位置)
+# --------------------------------------------------
+class TeacherPlayer:
+    def __init__(self):
+        self.frames = []
+        self.fps = 24.0
+        self.total = 0
+        self.pos = 0.0
+        self.playing = True
+        self.speed = 1.0
+        self.lo = 0
+        self.hi = 0
+        self.last = None
+        self.shown = -1
+
+    def load(self, path):
+        cap = cv2.VideoCapture(path)
+        self.fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        frames = []
+        while True:
+            ok, f = cap.read()
+            if not ok:
+                break
+            frames.append(cv2.cvtColor(fit_to_panel(f), cv2.COLOR_BGR2RGB))
+        cap.release()
+        self.frames = frames
+        self.total = len(frames)
+        self.reset()
+
+    def reset(self):
+        self.lo, self.hi = 0, max(0, self.total - 1)
+        self.pos = 0.0
+        self.playing = True
+        self.last = None
+        self.shown = -1
+
+    @property
+    def duration(self):
+        return self.total / self.fps if self.fps else 0.0
+
+    @property
+    def index(self):
+        return max(0, min(int(self.pos), self.total - 1))
+
+    def set_range(self, start1, end1):
+        """設定循環區間 (1 起算、含頭尾)。"""
+        self.lo = max(0, start1 - 1)
+        self.hi = min(self.total - 1, end1 - 1)
+        if not (self.lo <= self.pos <= self.hi + 0.999):
+            self.pos = float(self.lo)
+        self.shown = -1
+
+    def seek(self, index1):
+        self.pos = float(max(0, min(self.total - 1, index1 - 1)))
+        self.shown = -1
+
+    def step(self, delta):
+        self.playing = False
+        idx = int(self.pos) + delta
+        span = self.hi - self.lo + 1
+        self.pos = float(self.lo + (idx - self.lo) % span)
+        self.shown = -1
+
+    def advance(self, now):
+        """依時間推進；回傳是否需要重畫。"""
+        if self.last is None:
+            self.last = now
+        dt = min(now - self.last, 0.25)
+        self.last = now
+        if self.total == 0:
+            return False
+        if self.playing:
+            self.pos += dt * self.fps * self.speed
+            if self.pos >= self.hi + 1 or self.pos < self.lo:
+                span = self.hi - self.lo + 1
+                self.pos = self.lo + ((self.pos - self.lo) % span)
+        idx = self.index
+        changed = idx != self.shown
+        self.shown = idx
+        return changed
+
+
 # --------------------------------------------------
 # 主視窗
 # --------------------------------------------------
-class App:
-    def __init__(self, root):
-        self.root = root
-        root.title("手語互動練習")
+class App(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+        self.title("手語學習系統")
+        self.geometry("1320x900")
+        self.minsize(1180, 760)
 
-        self.clips = list_available_clips()
-        if not self.clips:
+        clips = list_available_clips()
+        if not clips:
             messagebox.showerror("錯誤", "找不到同時存在於 CSV、骨架與影片資料夾的句子。")
-            root.destroy()
+            self.after(10, self.destroy)
             return
+
+        self.sentences = {c: s for s, c in clips}
+        self.translations = load_translations()
+        self.progress = ProgressStore()
+        items = [(c, s, video_frame_count(os.path.join(VIDEO_DIR, c + ".mp4"))) for s, c in clips]
+        self.units = build_units(items)
+        self.order = [c[0] for u in self.units for c in u["clips"]]
+        self.unit_of = {c[0]: u["name"] for u in self.units for c in u["clips"]}
+
         self.landmarker = create_landmarker()
         self.last_ts = 0
         self.frame_size = (0, 0)
 
-        self.teacher_cap = None
-        self.teacher_fps = 30.0
-        self.teacher_duration = 0.0
-        self.teacher_seq = None
-        self.teacher_left = None
-        self.teacher_right = None
+        self.player = TeacherPlayer()
         self.clip_id = None
+        self.teacher_seq = self.teacher_left = self.teacher_right = None
+        self.slices = []
+        self.active_slice = None
+        self.last_result = None
 
-        self.cam = None          # 攝影機
-        self.sim_cap = None      # 備援：影片檔模擬
+        self.cam = None
+        self.cam_tried = False
+        self.sim_cap = None
         self.sim_first_frame = None
         self.sim_frames_read = 0
         self.sim_fps = 30.0
 
-        self.state = "idle"      # idle / countdown / recording
+        self.phase = "idle"      # idle / countdown / recording
         self.countdown_end = 0.0
         self.record_start = 0.0
-        self.rec = []            # (pts, lv, rv, pose_ok)
-        self.rec_size = (1, 1)
+        self.rec = []
 
         self._build_ui()
-        self._open_camera()
-        self.select_clip(0)
+        self.select_clip(self.order[0])
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
         self._tick_teacher()
         self._tick_student()
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     # ---------- UI ----------
     def _build_ui(self):
-        top = ttk.Frame(self.root, padding=6)
-        top.pack(fill="x")
-        ttk.Label(top, text="句子：").pack(side="left")
-        self.combo = ttk.Combobox(top, state="readonly", width=70,
-                                  values=[f"{s[:80]}  [{c}]" for s, c in self.clips])
-        self.combo.current(0)
-        self.combo.pack(side="left", padx=4)
-        self.combo.bind("<<ComboboxSelected>>", lambda e: self.select_clip(self.combo.current()))
-        self.duration_var = tk.StringVar()
-        ttk.Label(top, textvariable=self.duration_var).pack(side="left", padx=8)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self._build_sidebar()
+        self.main = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        self.main.grid(row=0, column=1, sticky="nsew", padx=(0, 8), pady=8)
+        self.main.grid_columnconfigure(0, weight=1)
+        self._build_steps(self.main)
+        self._build_info(self.main)
+        self._build_media(self.main)
+        self._build_diag(self.main)
 
-        self.sentence_var = tk.StringVar()
-        ttk.Label(self.root, textvariable=self.sentence_var, wraplength=2 * PANEL_W,
-                  font=("Arial", 13, "bold"), padding=6).pack(fill="x")
+    def _build_sidebar(self):
+        side = ctk.CTkFrame(self, width=330, corner_radius=0)
+        side.grid(row=0, column=0, sticky="nsew")
+        side.grid_propagate(False)
+        side.grid_rowconfigure(3, weight=1)
+        ctk.CTkLabel(side, text="手語學習系統", font=ctk.CTkFont(FONT, 22, "bold")).grid(
+            row=0, column=0, padx=16, pady=(16, 4), sticky="w")
+        side.grid_columnconfigure(0, weight=1)
+        self.overall_label = ctk.CTkLabel(side, text="", font=ctk.CTkFont(FONT, 13))
+        self.overall_label.grid(row=1, column=0, padx=16, sticky="w")
+        self.overall_bar = ctk.CTkProgressBar(side)
+        self.overall_bar.grid(row=2, column=0, padx=16, pady=(4, 8), sticky="ew")
+        self.course_list = ctk.CTkScrollableFrame(side, fg_color="transparent")
+        self.course_list.grid(row=3, column=0, sticky="nsew", padx=4)
+        self.unit_labels, self.clip_buttons = {}, {}
+        for u in self.units:
+            lab = ctk.CTkLabel(self.course_list, text="", anchor="w",
+                               font=ctk.CTkFont(FONT, 14, "bold"))
+            lab.pack(fill="x", padx=8, pady=(10, 2))
+            self.unit_labels[u["name"]] = lab
+            for clip_id, _s, _n in u["clips"]:
+                b = ctk.CTkButton(self.course_list, text="", anchor="w", height=32,
+                                  fg_color="transparent", border_width=1,
+                                  text_color=("gray10", "gray90"),
+                                  font=ctk.CTkFont(FONT, 12),
+                                  command=lambda c=clip_id: self.select_clip(c))
+                b.pack(fill="x", padx=6, pady=2)
+                self.clip_buttons[clip_id] = b
+        self.theme_switch = ctk.CTkSwitch(side, text="深色模式", command=self._toggle_theme)
+        self.theme_switch.select()
+        self.theme_switch.grid(row=4, column=0, padx=16, pady=12, sticky="w")
 
-        mid = ttk.Frame(self.root, padding=6)
-        mid.pack()
-        left = ttk.LabelFrame(mid, text="老師示範", padding=4)
-        left.grid(row=0, column=0, padx=6)
-        right = ttk.LabelFrame(mid, text="學生練習", padding=4)
-        right.grid(row=0, column=1, padx=6)
+    def _toggle_theme(self):
+        ctk.set_appearance_mode("dark" if self.theme_switch.get() else "light")
 
-        self.teacher_label = tk.Label(left, width=PANEL_W, height=PANEL_H, bg="black")
-        self.teacher_label.config(width=PANEL_W // 8, height=PANEL_H // 16)
-        self.teacher_label.pack()
-        ttk.Button(left, text="重播示範", command=self.replay_teacher).pack(pady=4)
+    def _build_steps(self, parent):
+        bar = ctk.CTkFrame(parent, corner_radius=12)
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        for i in range(3):
+            bar.grid_columnconfigure(i, weight=1)
+        titles = ["① 觀察與拆解", "② 實戰比劃錄製", "③ AI 診斷與複習"]
+        self.step_labels = []
+        for i, t in enumerate(titles):
+            lab = ctk.CTkLabel(bar, text=t, corner_radius=18, height=36,
+                               font=ctk.CTkFont(FONT, 14, "bold"))
+            lab.grid(row=0, column=i, padx=8, pady=8, sticky="ew")
+            self.step_labels.append(lab)
 
-        self.student_label = tk.Label(right, bg="black", fg="white", font=("Arial", 14),
-                                      width=PANEL_W // 8, height=PANEL_H // 16)
-        self.student_label.pack()
-        btns = ttk.Frame(right)
+    def set_step(self, step):
+        for i, lab in enumerate(self.step_labels):
+            if i + 1 == step:
+                lab.configure(fg_color="#1f6aa5", text_color="white")
+            else:
+                lab.configure(fg_color=("gray80", "gray25"), text_color=("gray30", "gray70"))
+
+    def _build_info(self, parent):
+        card = ctk.CTkFrame(parent, corner_radius=12)
+        card.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        card.grid_columnconfigure(0, weight=1)
+        self.unit_var = ctk.CTkLabel(card, text="", anchor="w", text_color="#4fa3e0",
+                                     font=ctk.CTkFont(FONT, 12, "bold"))
+        self.unit_var.grid(row=0, column=0, padx=16, pady=(10, 0), sticky="w")
+        self.zh_label = ctk.CTkLabel(card, text="", anchor="w", justify="left", wraplength=900,
+                                     font=ctk.CTkFont(FONT, 20, "bold"))
+        self.zh_label.grid(row=1, column=0, padx=16, pady=(2, 0), sticky="w")
+        self.en_label = ctk.CTkLabel(card, text="", anchor="w", justify="left", wraplength=900,
+                                     text_color=("gray30", "gray70"), font=ctk.CTkFont(FONT, 13))
+        self.en_label.grid(row=2, column=0, padx=16, sticky="w")
+        self.note_label = ctk.CTkLabel(card, text="", anchor="w", justify="left", wraplength=900,
+                                       font=ctk.CTkFont(FONT, 13))
+        self.note_label.grid(row=3, column=0, padx=16, pady=(4, 10), sticky="w")
+
+    def _build_media(self, parent):
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        row.grid_columnconfigure((0, 1), weight=1, uniform="media")
+
+        # --- 老師卡片 ---
+        t = ctk.CTkFrame(row, corner_radius=12)
+        t.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        ctk.CTkLabel(t, text="老師示範", font=ctk.CTkFont(FONT, 15, "bold")).pack(
+            anchor="w", padx=12, pady=(8, 4))
+        self.teacher_label = ctk.CTkLabel(t, text="載入中…", width=VIDEO_W, height=VIDEO_H,
+                                          fg_color="black", text_color="white", corner_radius=8)
+        self.teacher_label.pack(padx=12)
+
+        ctrl = ctk.CTkFrame(t, fg_color="transparent")
+        ctrl.pack(fill="x", padx=12, pady=(6, 0))
+        self.prev_btn = ctk.CTkButton(ctrl, text="◀ 上一幀", width=80, command=lambda: self._step(-1))
+        self.prev_btn.pack(side="left")
+        self.play_btn = ctk.CTkButton(ctrl, text="⏸ 暫停", width=80, command=self.toggle_play)
+        self.play_btn.pack(side="left", padx=6)
+        self.next_btn = ctk.CTkButton(ctrl, text="下一幀 ▶", width=80, command=lambda: self._step(1))
+        self.next_btn.pack(side="left")
+        self.replay_btn = ctk.CTkButton(ctrl, text="重播", width=60, command=self.replay_teacher)
+        self.replay_btn.pack(side="left", padx=6)
+        self.frame_label = ctk.CTkLabel(ctrl, text="Frame 0 / 0", font=ctk.CTkFont(FONT, 13))
+        self.frame_label.pack(side="right")
+
+        self.frame_slider = ctk.CTkSlider(t, from_=1, to=2, command=self._on_slider)
+        self.frame_slider.pack(fill="x", padx=12, pady=(6, 2))
+
+        sp = ctk.CTkFrame(t, fg_color="transparent")
+        sp.pack(fill="x", padx=12, pady=2)
+        ctk.CTkLabel(sp, text="倍速", font=ctk.CTkFont(FONT, 13)).pack(side="left", padx=(0, 6))
+        self.speed_btn = ctk.CTkSegmentedButton(sp, values=SPEEDS, command=self._on_speed)
+        self.speed_btn.set("1.0x")
+        self.speed_btn.pack(side="left", fill="x", expand=True)
+
+        sl = ctk.CTkFrame(t, fg_color="transparent")
+        sl.pack(fill="x", padx=12, pady=2)
+        ctk.CTkLabel(sl, text="分段", font=ctk.CTkFont(FONT, 13)).pack(side="left", padx=(0, 6))
+        self.slice_menu = ctk.CTkOptionMenu(sl, values=SLICE_MODES, width=130,
+                                            command=lambda _v: self._rebuild_slices())
+        self.slice_menu.pack(side="left")
+        self.custom_entry = ctk.CTkEntry(sl, width=56, placeholder_text="50")
+        self.custom_entry.insert(0, "50")
+        self.custom_entry.pack(side="left", padx=6)
+        self.custom_entry.bind("<Return>", lambda e: self._on_custom_entry())
+        self.custom_entry.bind("<FocusOut>", lambda e: self._on_custom_entry())
+        ctk.CTkLabel(sl, text="幀 / 段", font=ctk.CTkFont(FONT, 12)).pack(side="left")
+
+        self.slice_frame = ctk.CTkFrame(t, fg_color="transparent")
+        self.slice_frame.pack(fill="x", padx=12, pady=2)
+        self.range_label = ctk.CTkLabel(t, text="", anchor="w", text_color="#4fa3e0",
+                                        font=ctk.CTkFont(FONT, 12))
+        self.range_label.pack(fill="x", padx=14, pady=(0, 10))
+
+        # --- 學生卡片 ---
+        s = ctk.CTkFrame(row, corner_radius=12)
+        s.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        ctk.CTkLabel(s, text="學生練習", font=ctk.CTkFont(FONT, 15, "bold")).pack(
+            anchor="w", padx=12, pady=(8, 4))
+        self.student_label = ctk.CTkLabel(
+            s, text="看懂動作後，按「開始比劃」\n（進入步驟 2 時才會開啟攝影機）",
+            width=VIDEO_W, height=VIDEO_H, fg_color="black", text_color="white",
+            corner_radius=8, font=ctk.CTkFont(FONT, 14))
+        self.student_label.pack(padx=12)
+        self.status_label = ctk.CTkLabel(s, text="", font=ctk.CTkFont(FONT, 13), text_color="#e0912f")
+        self.status_label.pack(pady=(8, 2))
+        btns = ctk.CTkFrame(s, fg_color="transparent")
         btns.pack(pady=4)
-        self.start_btn = ttk.Button(btns, text="開始比劃（3秒倒數）", command=self.start_countdown)
-        self.start_btn.pack(side="left", padx=4)
-        self.sim_btn = ttk.Button(btns, text="載入影片檔模擬比劃", command=self.load_sim_video)
-        self.sim_btn.pack(side="left", padx=4)
+        self.start_btn = ctk.CTkButton(btns, text="開始比劃（3秒倒數）", height=40, width=200,
+                                       font=ctk.CTkFont(FONT, 15, "bold"),
+                                       command=self.start_practice)
+        self.start_btn.grid(row=0, column=0, padx=4)
+        self.sim_btn = ctk.CTkButton(btns, text="載入影片檔模擬比劃", height=40,
+                                     fg_color="gray40", command=self.load_sim_video)
+        self.sim_btn.grid(row=0, column=1, padx=4)
+        self.sim_btn.grid_remove()
 
-        bottom = ttk.LabelFrame(self.root, text="評分", padding=8)
-        bottom.pack(fill="x", padx=8, pady=6)
-        self.score_var = tk.StringVar(value="--")
-        self.grade_var = tk.StringVar(value="完成比劃後會顯示分數")
-        ttk.Label(bottom, textvariable=self.score_var, font=("Arial", 48, "bold")).pack(side="left", padx=20)
-        ttk.Label(bottom, textvariable=self.grade_var, font=("Arial", 20)).pack(side="left", padx=20)
-        self.retry_btn = ttk.Button(bottom, text="再試一次", command=self.retry, state="disabled")
-        self.retry_btn.pack(side="right", padx=10)
+    def _build_diag(self, parent):
+        card = ctk.CTkFrame(parent, corner_radius=12)
+        card.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        card.grid_columnconfigure(1, weight=1)
+        card.grid_columnconfigure(2, weight=1)
+        ctk.CTkLabel(card, text="AI 診斷", font=ctk.CTkFont(FONT, 15, "bold")).grid(
+            row=0, column=0, columnspan=3, padx=12, pady=(8, 0), sticky="w")
+
+        left = ctk.CTkFrame(card, fg_color="transparent")
+        left.grid(row=1, column=0, padx=16, pady=8, sticky="n")
+        self.score_label = ctk.CTkLabel(left, text="--", font=ctk.CTkFont(FONT, 64, "bold"))
+        self.score_label.pack()
+        self.grade_label = ctk.CTkLabel(left, text="完成比劃後會顯示診斷",
+                                        font=ctk.CTkFont(FONT, 15), wraplength=170)
+        self.grade_label.pack()
+        self.best_label = ctk.CTkLabel(left, text="", font=ctk.CTkFont(FONT, 12),
+                                       text_color=("gray30", "gray70"))
+        self.best_label.pack(pady=(4, 0))
+
+        mid = ctk.CTkFrame(card, fg_color="transparent")
+        mid.grid(row=1, column=1, padx=8, pady=8, sticky="nsew")
+        mid.grid_columnconfigure(1, weight=1)
+        self.metric_bars = {}
+        for r, (key, name) in enumerate([("left", "左手準確度"), ("right", "右手準確度"),
+                                         ("trajectory", "動作軌跡"), ("rhythm", "時間節奏")]):
+            ctk.CTkLabel(mid, text=name, width=84, anchor="w", font=ctk.CTkFont(FONT, 13)).grid(
+                row=r, column=0, pady=6, sticky="w")
+            bar = ctk.CTkProgressBar(mid, height=14)
+            bar.set(0)
+            bar.grid(row=r, column=1, padx=8, sticky="ew")
+            val = ctk.CTkLabel(mid, text="--", width=70, anchor="e", font=ctk.CTkFont(FONT, 12))
+            val.grid(row=r, column=2)
+            self.metric_bars[key] = (bar, val)
+
+        self.tips_label = ctk.CTkLabel(card, text="", anchor="nw", justify="left", wraplength=330,
+                                       font=ctk.CTkFont(FONT, 13))
+        self.tips_label.grid(row=1, column=2, padx=12, pady=8, sticky="nsew")
+
+        act = ctk.CTkFrame(card, fg_color="transparent")
+        act.grid(row=2, column=0, columnspan=3, pady=(0, 10))
+        self.review_btn = ctk.CTkButton(act, text="↻ 重看失分片段", state="disabled",
+                                        command=self.review_worst)
+        self.review_btn.pack(side="left", padx=6)
+        self.retry_btn = ctk.CTkButton(act, text="再練一次", state="disabled",
+                                       command=self.start_practice)
+        self.retry_btn.pack(side="left", padx=6)
+        self.next_lesson_btn = ctk.CTkButton(act, text="下一課 ▶", state="disabled",
+                                             fg_color="#2fa84f", hover_color="#278a42",
+                                             command=self.next_lesson)
+        self.next_lesson_btn.pack(side="left", padx=6)
+
+    # ---------- 課程 / 側邊欄 ----------
+    def refresh_sidebar(self):
+        passed_total = sum(1 for c in self.order if self.progress.passed(c))
+        self.overall_label.configure(
+            text=f"已通關 {passed_total} / {len(self.order)}（≥{PASS_SCORE:.0f} 分）　[ ] 內為歷史最高分")
+        self.overall_bar.set(passed_total / len(self.order))
+        for u in self.units:
+            ids = [c[0] for c in u["clips"]]
+            done = sum(1 for c in ids if self.progress.passed(c))
+            self.unit_labels[u["name"]].configure(text=f"{u['name']}  （{done}/{len(ids)}）")
+        for clip_id, btn in self.clip_buttons.items():
+            best = self.progress.best(clip_id)
+            mark = "✅" if self.progress.passed(clip_id) else "⬜"
+            tr = self.translations.get(clip_id, {}).get("zh_tw") or self.sentences[clip_id]
+            short = tr if len(tr) <= 10 else tr[:10] + "…"
+            score = f"{best:.0f}" if self.progress.attempts(clip_id) else "—"
+            btn.configure(text=f"{mark} {short}  [{score}]",
+                          fg_color=("#cfe3f5", "#1f4e79") if clip_id == self.clip_id else "transparent")
+
+    def select_clip(self, clip_id):
+        if self.phase != "idle":
+            return
+        self.clip_id = clip_id
+        sentence = self.sentences[clip_id]
+        tr = self.translations.get(clip_id, {})
+        self.unit_var.configure(text=self.unit_of[clip_id])
+        self.zh_label.configure(text=tr.get("zh_tw", "（尚無翻譯）"))
+        self.en_label.configure(text=sentence)
+        note = tr.get("note", "")
+        self.note_label.configure(text=f"學習提示：{note}" if note else "")
+
+        self.teacher_label.configure(text="載入中…")
+        self.update_idletasks()
+        self.player.load(os.path.join(VIDEO_DIR, clip_id + ".mp4"))
+        self.frame_slider.configure(from_=1, to=max(2, self.player.total),
+                                    number_of_steps=max(1, self.player.total - 1))
+        self.teacher_seq, self.teacher_left, self.teacher_right = load_clip_keypoints(
+            os.path.join(DEFAULT_BASE_DIR, clip_id))
+        self.speed_btn.set("1.0x")
+        self.player.speed = 1.0
+        self.slice_menu.set(SLICE_MODES[0])
+        self._rebuild_slices()
+        self.play_btn.configure(text="⏸ 暫停")
+        self.reset_result()
+        self.set_step(1)
+        self.status_label.configure(text="")
+        idx = self.order.index(clip_id)
+        self.next_lesson_btn.configure(state="normal" if idx + 1 < len(self.order) else "disabled")
+        self.refresh_sidebar()
+
+    def next_lesson(self):
+        idx = self.order.index(self.clip_id)
+        if idx + 1 < len(self.order):
+            self.select_clip(self.order[idx + 1])
+
+    # ---------- 老師播放控制 ----------
+    def _locked(self):
+        return self.phase != "idle"
+
+    def toggle_play(self):
+        if self._locked():
+            return
+        self.player.playing = not self.player.playing
+        self.play_btn.configure(text="⏸ 暫停" if self.player.playing else "▶ 播放")
+
+    def _step(self, delta):
+        if self._locked():
+            return
+        self.player.step(delta)
+        self.play_btn.configure(text="▶ 播放")
+
+    def replay_teacher(self):
+        if self._locked():
+            return
+        self.player.pos = float(self.player.lo)
+        self.player.playing = True
+        self.player.shown = -1
+        self.play_btn.configure(text="⏸ 暫停")
+
+    def _on_slider(self, value):
+        if self._locked():
+            return
+        idx = int(round(value))
+        if not (self.player.lo + 1 <= idx <= self.player.hi + 1):
+            self.slice_menu.set(SLICE_MODES[0])
+            self._rebuild_slices()
+        self.player.seek(idx)
+
+    def _on_speed(self, value):
+        if self._locked():
+            self.speed_btn.set("1.0x")
+            return
+        self.player.speed = float(value.rstrip("x"))
+
+    def _custom_n(self):
+        try:
+            return max(5, int(self.custom_entry.get()))
+        except ValueError:
+            return 50
+
+    def _on_custom_entry(self):
+        if self.slice_menu.get().startswith("自訂"):
+            self._rebuild_slices()
+
+    def _rebuild_slices(self):
+        if self._locked():
+            return
+        mode = self.slice_menu.get()
+        self.slices = slice_ranges(self.player.total, mode, self._custom_n())
+        for w in self.slice_frame.winfo_children():
+            w.destroy()
+        self.slice_buttons = []
+        if mode.startswith("完整"):
+            self.active_slice = None
+            self.player.set_range(1, self.player.total)
+            self._update_range_label()
+            return
+        for i, (a, b) in enumerate(self.slices):
+            btn = ctk.CTkButton(self.slice_frame, text=f"片段 {i + 1}：{a}–{b} 幀", width=120,
+                                height=28, font=ctk.CTkFont(FONT, 12),
+                                command=lambda k=i: self.play_slice(k))
+            btn.grid(row=i // 3, column=i % 3, padx=2, pady=2, sticky="ew")
+            self.slice_buttons.append(btn)
+        self.play_slice(0)
+
+    def play_slice(self, k):
+        if self._locked() or k >= len(self.slices):
+            return
+        self.active_slice = k
+        a, b = self.slices[k]
+        self.player.set_range(a, b)
+        self.player.pos = float(a - 1)
+        self.player.playing = True
+        self.play_btn.configure(text="⏸ 暫停")
+        for i, btn in enumerate(self.slice_buttons):
+            btn.configure(fg_color=("#1f6aa5" if i == k else ("#3b8ed0", "#1f6aa5")))
+            btn.configure(border_width=2 if i == k else 0, border_color="white")
+        self._update_range_label()
+
+    def _update_range_label(self, custom=None):
+        a, b = self.player.lo + 1, self.player.hi + 1
+        full = (a == 1 and b == self.player.total)
+        what = custom or ("完整影片" if full else f"片段循環")
+        self.range_label.configure(text=f"循環範圍：{what}（第 {a}–{b} 幀，{self.player.speed:g}x）")
+
+    def _tick_teacher(self):
+        if self.player.total:
+            if self.player.advance(time.monotonic()):
+                idx = self.player.index
+                img = to_ctk_image(self.player.frames[idx])
+                self.teacher_label.configure(image=img, text="")
+                self.teacher_label.image = img
+                self.frame_label.configure(text=f"Frame {idx + 1} / {self.player.total}")
+                self.frame_slider.set(idx + 1)
+        self.after(15, self._tick_teacher)
 
     # ---------- 攝影機 ----------
     def _open_camera(self):
+        self.cam_tried = True
         cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
         if cap is not None and cap.isOpened() and cap.read()[0]:
             self.cam = cap
-            self.sim_btn.pack_forget()
+            self.sim_btn.grid_remove()
         else:
             if cap is not None:
                 cap.release()
             self.cam = None
-            self.start_btn.config(state="disabled")
-            self.student_label.config(
-                text="未偵測到攝影機\n請按「載入影片檔模擬比劃」", image="")
+            self.sim_btn.grid()
+            self.student_label.configure(
+                text="未偵測到攝影機\n請按「載入影片檔模擬比劃」\n用影片檔測試流程")
 
     def load_sim_video(self):
         path = filedialog.askopenfilename(
@@ -287,42 +732,10 @@ class App:
         self.sim_first_frame = first
         self.sim_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        self.start_btn.config(state="normal")
+        self.status_label.configure(text="已載入模擬影片，可按「開始比劃」")
 
     def _source_ready(self):
         return self.cam is not None or self.sim_cap is not None
-
-    # ---------- 句子 / 老師 ----------
-    def select_clip(self, idx):
-        sentence, clip_id = self.clips[idx]
-        self.clip_id = clip_id
-        path = os.path.join(VIDEO_DIR, clip_id + ".mp4")
-        self.sentence_var.set(sentence)
-        self.teacher_duration = video_duration(path)
-        self.duration_var.set(f"影片長度：{self.teacher_duration:.1f} 秒")
-        if self.teacher_cap is not None:
-            self.teacher_cap.release()
-        self.teacher_cap = cv2.VideoCapture(path)
-        self.teacher_fps = self.teacher_cap.get(cv2.CAP_PROP_FPS) or 30.0
-        self.teacher_seq, self.teacher_left, self.teacher_right = load_clip_keypoints(
-            os.path.join(DEFAULT_BASE_DIR, clip_id))
-        self.reset_result()
-        self.cancel_recording()
-
-    def replay_teacher(self):
-        if self.teacher_cap is not None:
-            self.teacher_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
-    def _tick_teacher(self):
-        if self.teacher_cap is not None:
-            ok, frame = self.teacher_cap.read()
-            if not ok:
-                self.teacher_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                ok, frame = self.teacher_cap.read()
-            if ok:
-                self._teacher_photo = to_photo(frame)
-                self.teacher_label.config(image=self._teacher_photo, width=0, height=0)
-        self.root.after(int(1000 / self.teacher_fps), self._tick_teacher)
 
     # ---------- 學生 ----------
     def _read_student_frame(self):
@@ -331,13 +744,13 @@ class App:
             ok, frame = self.cam.read()
             return frame if ok else None
         if self.sim_cap is not None:
-            if self.state == "countdown":
+            if self.phase == "countdown":
                 return self.sim_first_frame.copy()
             ok, frame = self.sim_cap.read()
             if ok:
                 self.sim_frames_read += 1
                 return frame
-            if self.state == "recording":
+            if self.phase == "recording":
                 return None
             self.sim_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             ok, frame = self.sim_cap.read()
@@ -345,7 +758,7 @@ class App:
         return None
 
     def reset_landmarker(self):
-        """畫面來源或解析度改變時，重建偵測器 (MediaPipe 串流中途換解析度會出錯)。"""
+        """畫面來源或解析度改變時重建偵測器 (MediaPipe 串流中途換解析度會出錯)。"""
         try:
             self.landmarker.close()
         except Exception:
@@ -367,109 +780,219 @@ class App:
     def _tick_student(self):
         if self._source_ready():
             frame = self._read_student_frame()
-            if frame is None and self.state == "recording":
+            if frame is None and self.phase == "recording":
                 self.finish_recording()
             elif frame is not None:
                 # 1) 先用「原始未翻轉」畫面偵測，關鍵點左右才會與 OpenPose 老師骨架同側
                 pts, lv, rv, ok = self._detect(frame)
                 if ok:
                     draw_skeleton(frame, pts, lv, rv)
-                if self.state == "recording":
+                if self.phase == "recording":
                     self.rec.append((pts, lv, rv, ok))
-                    self.rec_size = frame.shape[:2]
                 if self.cam is not None:
                     # 2) 偵測與骨架繪製都完成後，才水平翻轉給使用者看 (鏡像僅用於顯示)
                     frame = cv2.flip(frame, 1)
                 self._overlay(frame)
-                self._student_photo = to_photo(frame)
-                self.student_label.config(image=self._student_photo, text="", width=0, height=0)
+                img = to_ctk_image(cv2.cvtColor(fit_to_panel(frame), cv2.COLOR_BGR2RGB))
+                self.student_label.configure(image=img, text="")
+                self.student_label.image = img
                 self._check_state()
-        self.root.after(10, self._tick_student)
+        self.after(10, self._tick_student)
 
     def _overlay(self, frame):
         h, w = frame.shape[:2]
-        if self.state == "countdown":
+        if self.phase == "countdown":
             n = max(1, int(np.ceil(self.countdown_end - time.monotonic())))
             cv2.putText(frame, str(n), (w // 2 - 40, h // 2 + 40),
                         cv2.FONT_HERSHEY_SIMPLEX, 5, (0, 0, 255), 10)
-        elif self.state == "recording":
+        elif self.phase == "recording":
             cv2.putText(frame, "REC", (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 255), 4)
 
     def _check_state(self):
         now = time.monotonic()
-        if self.state == "countdown" and now >= self.countdown_end:
-            self.state = "recording"
+        if self.phase == "countdown" and now >= self.countdown_end:
+            self.phase = "recording"
             self.rec = []
             self.record_start = now
             self.sim_frames_read = 0
             if self.sim_cap is not None:
                 self.sim_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            self.replay_teacher()
-        elif self.state == "recording":
+            self.player.pos = 0.0
+            self.player.playing = True
+            self.player.last = None
+            self.player.shown = -1
+            self.status_label.configure(text="錄製中，請跟著老師比劃！")
+        elif self.phase == "recording":
             if self.cam is not None:
                 elapsed = now - self.record_start
             else:
                 elapsed = self.sim_frames_read / self.sim_fps
-            if elapsed >= self.teacher_duration:
+            if elapsed >= self.player.duration:
                 self.finish_recording()
 
-    # ---------- 流程 ----------
-    def start_countdown(self):
-        if not self._source_ready() or self.state != "idle":
+    # ---------- 練習流程 ----------
+    def start_practice(self):
+        if self.phase != "idle":
+            return
+        if not self._source_ready() and not self.cam_tried:
+            self.status_label.configure(text="正在開啟攝影機…")
+            self.update_idletasks()
+            self._open_camera()
+        if not self._source_ready():
+            self.status_label.configure(text="沒有可用的畫面來源，請載入影片檔模擬")
             return
         self.reset_result()
-        self.state = "countdown"
+        self.set_step(2)
+        # 錄製以 1.0x、完整影片進行，倒數期間老師停在第 1 幀；結束後還原使用者的切段設定
+        self.saved_slice = (self.slice_menu.get(), self.custom_entry.get())
+        self.speed_btn.set("1.0x")
+        self.player.speed = 1.0
+        self.slice_menu.set(SLICE_MODES[0])
+        self._rebuild_slices()
+        self.player.set_range(1, self.player.total)
+        self.player.pos = 0.0
+        self.player.playing = False
+        self.player.shown = -1
+        self.play_btn.configure(text="⏸ 暫停")
+        self._update_range_label("完整影片")
+        self.phase = "countdown"
         self.countdown_end = time.monotonic() + COUNTDOWN_SECONDS
-        self.start_btn.config(state="disabled")
-        self.grade_var.set("準備…")
+        self._set_buttons(False)
+        self.status_label.configure(text="準備…")
 
-    def cancel_recording(self):
-        self.state = "idle"
-        self.rec = []
-        if self._source_ready():
-            self.start_btn.config(state="normal")
+    def _set_buttons(self, enabled):
+        st = "normal" if enabled else "disabled"
+        for b in (self.start_btn, self.prev_btn, self.play_btn, self.next_btn, self.replay_btn):
+            b.configure(state=st)
 
     def finish_recording(self):
-        self.state = "idle"
+        self.phase = "idle"
         rec, self.rec = self.rec, []
-        if self._source_ready():
-            self.start_btn.config(state="normal")
+        self._set_buttons(True)
+        self.player.playing = True
+        self.player.last = None
+        self.status_label.configure(text="")
+        self._restore_slice_mode()
         if len(rec) < 10:
-            self.grade_var.set("錄到的畫面太少，請再試一次")
-            self.retry_btn.config(state="normal")
+            self._fail("錄到的畫面太少，請再試一次")
             return
         frames = np.array([r[0] for r in rec])
         student_seq, s_left, s_right = normalize_sequence(
             frames, [r[1] for r in rec], [r[2] for r in rec])
         if len(student_seq) < 10:
-            self.grade_var.set("沒有偵測到上半身，請再試一次")
-            self.retry_btn.config(state="normal")
+            self._fail("沒有偵測到上半身，請再試一次")
             return
-        result = evaluate(self.teacher_seq, student_seq, self.teacher_left,
-                          self.teacher_right, s_left, s_right)
-        score = result["score"]
-        self.score_var.set(f"{score:.1f}")
-        self.grade_var.set(f"{grade(score)}  {result['message']}".strip())
-        self.retry_btn.config(state="normal")
+        result = evaluate(self.teacher_seq, student_seq, self.teacher_left, self.teacher_right,
+                          s_left, s_right, teacher_frames=self.player.total)
+        self.last_result = result
+        self.progress.record(self.clip_id, result["score"])
+        self.show_diagnostics(result)
+        self.refresh_sidebar()
+        self.set_step(3)
+        try:
+            self.main._parent_canvas.yview_moveto(1.0)
+        except Exception:
+            pass
 
+    def _restore_slice_mode(self):
+        mode, custom = getattr(self, "saved_slice", (SLICE_MODES[0], "50"))
+        self.custom_entry.delete(0, "end")
+        self.custom_entry.insert(0, custom)
+        self.slice_menu.set(mode)
+        self._rebuild_slices()
+
+    def _fail(self, text):
+        self._restore_slice_mode()
+        self.set_step(1)
+        self.grade_label.configure(text=text)
+        self.retry_btn.configure(state="normal")
+
+    # ---------- 診斷面板 ----------
     def reset_result(self):
-        self.score_var.set("--")
-        self.grade_var.set("完成比劃後會顯示分數")
-        self.retry_btn.config(state="disabled")
+        self.last_result = None
+        self.score_label.configure(text="--", text_color=("gray10", "gray90"))
+        self.grade_label.configure(text="完成比劃後會顯示診斷")
+        self.best_label.configure(text="")
+        self.tips_label.configure(text="")
+        for bar, val in self.metric_bars.values():
+            bar.set(0)
+            bar.configure(progress_color=("#3b8ed0", "#1f6aa5"))
+            val.configure(text="--")
+        self.review_btn.configure(state="disabled")
+        self.retry_btn.configure(state="disabled")
 
-    def retry(self):
-        self.reset_result()
-        self.start_countdown()
+    def show_diagnostics(self, result):
+        score = result["score"]
+        diag = result["diagnostics"]
+        self.score_label.configure(text=f"{score:.1f}", text_color=score_color(score))
+        text = grade(score)
+        if result["message"]:
+            text += "\n" + result["message"]
+        self.grade_label.configure(text=text)
+        best = self.progress.best(self.clip_id)
+        mark = "　✅ 已通關" if best >= PASS_SCORE else ""
+        self.best_label.configure(text=f"歷史最高 {best:.1f}{mark}")
 
+        for key, (bar, val) in self.metric_bars.items():
+            v = diag["metrics"].get(key)
+            if v is None:
+                bar.set(0)
+                val.configure(text="老師未使用")
+            else:
+                bar.set(v / 100.0)
+                bar.configure(progress_color=score_color(v))
+                val.configure(text=f"{v:.0f}")
+
+        tips = list(diag["suggestions"])
+        w = diag["worst_segment"]
+        if w["frame_start"] is not None:
+            # 對應到目前的切段；完整播放時以「切 3 段」為例
+            full = self.slice_menu.get().startswith("完整")
+            slices = slice_ranges(self.player.total, "切 3 段") if full else self.slices
+            best_k, best_ov = None, 0
+            for k, (a, b) in enumerate(slices):
+                ov = min(b, w["frame_end"]) - max(a, w["frame_start"]) + 1
+                if ov > best_ov:
+                    best_k, best_ov = k, ov
+            if best_k is not None:
+                tag = f"（切 3 段時對應「片段 {best_k + 1}」）" if full else f"（對應目前的「片段 {best_k + 1}」）"
+                tips = [t + tag if "偏差最大" in t else t for t in tips]
+        self.tips_label.configure(text="改善建議\n" + "\n".join(f"●{t}" for t in tips))
+        self.review_btn.configure(state="normal" if w["frame_start"] is not None else "disabled")
+        self.retry_btn.configure(state="normal")
+
+    def review_worst(self):
+        """把老師影片切到失分最多的幀區間，降速為 0.5x 循環播放。"""
+        if self.phase != "idle" or self.last_result is None:
+            return
+        w = self.last_result["diagnostics"]["worst_segment"]
+        if w["frame_start"] is None:
+            return
+        self.slice_menu.set(SLICE_MODES[0])
+        self._rebuild_slices()
+        self.player.set_range(w["frame_start"], w["frame_end"])
+        self.player.pos = float(w["frame_start"] - 1)
+        self.player.playing = True
+        self.player.speed = 0.5
+        self.speed_btn.set("0.5x")
+        self.play_btn.configure(text="⏸ 暫停")
+        self._update_range_label(f"失分片段（動作{w['name']}）")
+        try:
+            self.main._parent_canvas.yview_moveto(0.0)
+        except Exception:
+            pass
+
+    # ---------- 結束 ----------
     def on_close(self):
-        for cap in (self.cam, self.sim_cap, self.teacher_cap):
+        for cap in (self.cam, self.sim_cap):
             if cap is not None:
                 cap.release()
-        self.landmarker.close()
-        self.root.destroy()
+        try:
+            self.landmarker.close()
+        except Exception:
+            pass
+        self.destroy()
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+    App().mainloop()
